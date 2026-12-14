@@ -1,10 +1,10 @@
 {
-	"id": "pomodoro-timer",
-	"name": "Pomodoro Timer",
-	"version": "1.2.3",
+	"id": "pomodoro-timer-custom",
+	"name": "Pomodoro Timer (Custom)",
+	"version": "1.2.3-custom",
 	"minAppVersion": "0.15.0",
 	"description": "A pomodoro timer that helps manage your daily focus",
-	"author": "eatgrass",
+	"author": "eatgrass (Forked)",
 	"fundingUrl": "https://www.buymeacoffee.com/eatgrass",
 	"authorUrl": "https://github.com/eatgrass",
 	"isDesktopOnly": false
