@@ -5227,11 +5227,12 @@ var TaskTracker = class {
     await this.plugin.app.vault.process(file, (content) => {
       const lines = content.split("\n");
       let targetLineNr = -1;
+      const desc = (targetTask.description || targetTask.name || "").trim();
       if (targetTask.line >= 0 && targetTask.line < lines.length) {
         const comp = extractTaskComponents(lines[targetTask.line]);
         if (comp) {
           const det = DESERIALIZERS[format].deserialize(comp.body);
-          if (det.description === targetTask.description) {
+          if (det.description === desc || (desc && (det.description.includes(desc) || comp.body.includes(desc)))) {
             targetLineNr = targetTask.line;
           }
         }
@@ -5241,7 +5242,19 @@ var TaskTracker = class {
           const comp = extractTaskComponents(lines[i]);
           if (comp) {
             const det = DESERIALIZERS[format].deserialize(comp.body);
-            if (det.description === targetTask.description) {
+            if (det.description === desc) {
+              targetLineNr = i;
+              break;
+            }
+          }
+        }
+      }
+      if (targetLineNr === -1 && desc) {
+        for (let i = 0; i < lines.length; i++) {
+          const comp = extractTaskComponents(lines[i]);
+          if (comp) {
+            const det = DESERIALIZERS[format].deserialize(comp.body);
+            if (det.description.includes(desc) || comp.body.includes(desc)) {
               targetLineNr = i;
               break;
             }
@@ -5268,8 +5281,12 @@ var TaskTracker = class {
     });
     if (updated) {
       this.plugin.tasks.loadFileTasks(file);
+      const itm = this.plugin.app.plugins && this.plugin.app.plugins.plugins && this.plugin.app.plugins.plugins["integrated-task-manager-custom"];
+      if (itm && itm.index && typeof itm.index.refreshPath === "function") {
+        void itm.index.refreshPath(file.path);
+      }
       const isNowChecked = !wasChecked;
-      if (this.state.task && this.state.task.description === targetTask.description) {
+      if (this.state.task && ((this.state.task.path === targetTask.path && this.state.task.line === targetTask.line) || this.state.task.description === targetTask.description)) {
         this.store.update((state) => {
           if (state.task) {
             state.task.checked = isNowChecked;
@@ -5475,6 +5492,14 @@ var PomodoroTimerPlugin = class extends import_obsidian10.Plugin {
       }
     });
     this.addCommand({
+      id: "toggle-floating-timer-panel",
+      name: "Toggle floating timer panel",
+      noActivate: true,
+      callback: () => {
+        this.toggleFloatingPanel();
+      }
+    });
+    this.addCommand({
       id: "reset-timer",
       name: "Reset timer",
       callback: () => {
@@ -5510,8 +5535,36 @@ var PomodoroTimerPlugin = class extends import_obsidian10.Plugin {
     var _a;
     return ((_a = this.settingTab) == null ? void 0 : _a.getSettings()) || PomodoroSettings.DEFAULT_SETTINGS;
   }
+  toggleFloatingPanel() {
+    if (this.floatingPanel) {
+      this.closeFloatingPanel();
+      return;
+    }
+    if (import_obsidian10.Platform.isMobile) {
+      new import_obsidian10.Notice("Floating timer panel is only available on desktop.");
+      return;
+    }
+    try {
+      const panel = new FloatingPomodoroPanel(this);
+      if (panel.open()) {
+        this.floatingPanel = panel;
+      } else {
+        new import_obsidian10.Notice("Floating timer panel is only available on desktop.");
+      }
+    } catch (err) {
+      console.error("Floating pomodoro panel failed:", err);
+      new import_obsidian10.Notice("Could not open floating timer panel.");
+    }
+  }
+  closeFloatingPanel() {
+    if (this.floatingPanel) {
+      this.floatingPanel.close();
+      this.floatingPanel = void 0;
+    }
+  }
   onunload() {
     var _a, _b, _c, _d;
+    this.closeFloatingPanel();
     (_a = this.settingTab) == null ? void 0 : _a.unload();
     (_b = this.timer) == null ? void 0 : _b.destroy();
     (_c = this.tasks) == null ? void 0 : _c.destroy();
@@ -5533,5 +5586,237 @@ var PomodoroTimerPlugin = class extends import_obsidian10.Plugin {
     workspace.revealLeaf(leaf);
   }
 };
+
+
+class FloatingPomodoroPanel {
+  constructor(plugin) {
+    this.plugin = plugin;
+    this.closed = false;
+    this.win = void 0;
+    this.remote = void 0;
+    this.wa = void 0;
+    this.unsubs = [];
+    this.channel = "pomo-fp-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+    this.ipcHandler = (_ev, msg) => {
+      void this.handleMessage(msg);
+    };
+  }
+  cleanTitle(raw) {
+    const s = String(raw || "");
+    return s.replace(/\[🍅::.*?\]/g, "").replace(/🍅::\s*\d*\/?\d*/g, "").trim() || s.trim();
+  }
+  collectIcons() {
+    const names = ["play", "pause", "rotate-ccw", "x", "check"];
+    const out = {};
+    const tmp = document.createElement("div");
+    for (const name of names) {
+      tmp.textContent = "";
+      (0, import_obsidian10.setIcon)(tmp, name);
+      out[name] = tmp.innerHTML;
+    }
+    return out;
+  }
+  buildState() {
+    var _a, _b;
+    const t = (_a = this.plugin.timer) == null ? void 0 : _a.state;
+    const task = (_b = this.plugin.tracker) == null ? void 0 : _b.task;
+    const count = (t == null ? void 0 : t.count) || 0;
+    const elapsed = (t == null ? void 0 : t.elapsed) || 0;
+    const remainMs = Math.max(0, count - elapsed);
+    const min = Math.floor(remainMs / 6e4);
+    const sec = Math.floor(remainMs % 6e4 / 1e3);
+    const time = `${min < 10 ? "0" : ""}${min}:${sec < 10 ? "0" : ""}${sec}`;
+    const progress = count > 0 ? Math.min(1, Math.max(0, elapsed / count)) : 0;
+    let taskPayload = null;
+    if (task && (task.name || task.description)) {
+      const cleanName = this.cleanTitle(task.name || task.description);
+      taskPayload = {
+        name: cleanName,
+        checked: !!task.checked,
+        actual: typeof task.actual === "number" ? task.actual : -1,
+        expected: typeof task.expected === "number" ? task.expected : 0,
+        hasPath: !!task.path
+      };
+    }
+    return {
+      mode: (t == null ? void 0 : t.mode) || "WORK",
+      running: !!(t == null ? void 0 : t.running),
+      inSession: !!(t == null ? void 0 : t.inSession),
+      time,
+      progress,
+      workLen: (t == null ? void 0 : t.workLen) || 25,
+      breakLen: (t == null ? void 0 : t.breakLen) || 5,
+      task: taskPayload
+    };
+  }
+  reply(payload) {
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.webContents.send(this.channel + "-reply", payload);
+    }
+  }
+  pushState() {
+    if (!this.closed) {
+      this.reply({ type: "state", state: this.buildState() });
+    }
+  }
+  applyHeight(height, pinTopRight = false) {
+    if (!this.win || this.win.isDestroyed()) return;
+    const width = 268;
+    const h = Math.min(Math.max(76, Math.ceil(height || 92)), 150);
+    const margin = 12;
+    if (pinTopRight) {
+      const wa = (this.remote && this.remote.screen ? this.remote.screen.getPrimaryDisplay().workArea : this.wa);
+      if (!wa) return;
+      this.wa = wa;
+      const x = Math.max(wa.x + margin, wa.x + wa.width - width - margin);
+      const y = wa.y + margin;
+      this.win.setBounds({ x, y, width, height: h });
+      return;
+    }
+    const bounds = this.win.getBounds();
+    const wa = (this.remote && this.remote.screen ? this.remote.screen.getDisplayMatching(bounds).workArea : this.wa);
+    if (!wa) {
+      this.win.setBounds({ x: bounds.x, y: bounds.y, width, height: h });
+      return;
+    }
+    this.wa = wa;
+    const x = Math.min(Math.max(wa.x + margin, bounds.x), Math.max(wa.x + margin, wa.x + wa.width - width - margin));
+    const y = Math.min(Math.max(wa.y + margin, bounds.y), Math.max(wa.y + margin, wa.y + wa.height - h - margin));
+    this.win.setBounds({ x, y, width, height: h });
+  }
+  async handleMessage(msg) {
+    if (this.closed || !msg || !msg.type) return;
+    if (msg.type === "ready") {
+      const isDark = document.body.classList.contains("theme-dark");
+      this.reply({
+        type: "init",
+        isDark,
+        icons: this.collectIcons(),
+        state: this.buildState()
+      });
+      return;
+    }
+    if (msg.type === "show") {
+      this.applyHeight(msg.height, true);
+      if (this.win && !this.win.isDestroyed()) {
+        this.win.showInactive();
+      }
+      return;
+    }
+    if (msg.type === "resize") {
+      this.applyHeight(msg.height, false);
+      return;
+    }
+    if (msg.type === "toggleTimer") {
+      this.plugin.timer && this.plugin.timer.toggleTimer();
+      return;
+    }
+    if (msg.type === "reset") {
+      this.plugin.timer && this.plugin.timer.reset();
+      return;
+    }
+    if (msg.type === "toggleMode") {
+      this.plugin.timer && this.plugin.timer.toggleMode();
+      return;
+    }
+    if (msg.type === "completeTask") {
+      if (this.plugin.tracker && this.plugin.tracker.task) {
+        await this.plugin.tracker.toggleTaskCompletion(this.plugin.tracker.task);
+        this.pushState();
+      }
+      return;
+    }
+    if (msg.type === "clearTask") {
+      this.plugin.tracker && this.plugin.tracker.clear();
+      return;
+    }
+    if (msg.type === "close") {
+      this.close();
+    }
+  }
+  open() {
+    const electron = require("electron");
+    const remote = electron && electron.remote;
+    if (!remote || !remote.BrowserWindow || !remote.screen || !remote.ipcMain) {
+      return false;
+    }
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    const url = require("url");
+    this.remote = remote;
+    const wa = remote.screen.getPrimaryDisplay().workArea;
+    this.wa = wa;
+    const width = 268;
+    const initHeight = 96;
+    const margin = 12;
+    const x = Math.max(wa.x + margin, wa.x + wa.width - width - margin);
+    const y = wa.y + margin;
+    const htmlPath = path.join(os.tmpdir(), "pomodoro-floating-panel.html");
+    fs.writeFileSync(htmlPath, "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>Pomodoro</title>\n<style>\n  *, *::before, *::after { box-sizing: border-box; }\n  html, body {\n    margin: 0;\n    padding: 0;\n    width: 100%;\n    height: 100%;\n    background: transparent;\n    overflow: hidden;\n    font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", sans-serif;\n    -webkit-font-smoothing: antialiased;\n    user-select: none;\n  }\n  .fp-wrap {\n    padding: 4px;\n    width: 100%;\n  }\n  .fp-card {\n    position: relative;\n    overflow: hidden;\n    border-radius: 14px;\n    padding: 11px 12px 10px;\n    background: rgba(24, 24, 28, 0.58);\n    border: 1px solid rgba(255, 255, 255, 0.14);\n    color: rgba(255, 255, 255, 0.94);\n    backdrop-filter: blur(18px);\n    -webkit-backdrop-filter: blur(18px);\n    transition: background 160ms ease, border-color 160ms ease;\n    -webkit-app-region: drag;\n  }\n  button { -webkit-app-region: no-drag; }\n  .fp-card:hover {\n    background: rgba(24, 24, 28, 0.78);\n    border-color: rgba(255, 255, 255, 0.22);\n  }\n  body.theme-light .fp-card {\n    background: rgba(255, 255, 255, 0.68);\n    border: 1px solid rgba(0, 0, 0, 0.12);\n    color: rgba(20, 20, 24, 0.92);\n  }\n  body.theme-light .fp-card:hover {\n    background: rgba(255, 255, 255, 0.86);\n    border-color: rgba(0, 0, 0, 0.18);\n  }\n  .fp-progress-track {\n    position: absolute;\n    top: 0;\n    left: 0;\n    right: 0;\n    height: 3px;\n    background: rgba(255, 255, 255, 0.08);\n  }\n  body.theme-light .fp-progress-track {\n    background: rgba(0, 0, 0, 0.07);\n  }\n  .fp-progress-bar {\n    height: 100%;\n    width: 0%;\n    background: #ef4444;\n    transition: width 320ms linear, background 200ms ease;\n  }\n  .fp-card.is-break .fp-progress-bar {\n    background: #10b981;\n  }\n  .fp-row-main {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n    margin-top: 2px;\n  }\n  .fp-mode {\n    display: inline-flex;\n    align-items: center;\n    gap: 4px;\n    padding: 2px 7px;\n    border: 0;\n    border-radius: 999px;\n    background: rgba(239, 68, 68, 0.2);\n    color: #fca5a5;\n    font-family: inherit;\n    font-size: 10px;\n    font-weight: 700;\n    letter-spacing: 0.04em;\n    cursor: pointer;\n    flex: none;\n    transition: background 140ms ease;\n  }\n  .fp-mode:hover { background: rgba(239, 68, 68, 0.32); }\n  .fp-card.is-break .fp-mode {\n    background: rgba(16, 185, 129, 0.22);\n    color: #6ee7b7;\n  }\n  .fp-card.is-break .fp-mode:hover { background: rgba(16, 185, 129, 0.34); }\n  body.theme-light .fp-mode { color: #b91c1c; background: rgba(239, 68, 68, 0.14); }\n  body.theme-light .fp-mode:hover { background: rgba(239, 68, 68, 0.22); }\n  body.theme-light .fp-card.is-break .fp-mode { color: #047857; background: rgba(16, 185, 129, 0.16); }\n  body.theme-light .fp-card.is-break .fp-mode:hover { background: rgba(16, 185, 129, 0.24); }\n  .fp-dot {\n    width: 6px;\n    height: 6px;\n    border-radius: 50%;\n    background: currentColor;\n    opacity: 0.45;\n  }\n  .fp-card.is-running .fp-dot {\n    opacity: 1;\n    animation: fp-pulse 1.6s ease-in-out infinite;\n  }\n  @keyframes fp-pulse {\n    0%, 100% { opacity: 1; transform: scale(1); }\n    50% { opacity: 0.38; transform: scale(0.85); }\n  }\n  .fp-time {\n    font-size: 20px;\n    font-weight: 700;\n    font-variant-numeric: tabular-nums;\n    letter-spacing: 0.01em;\n    line-height: 1;\n    flex: 1 1 auto;\n    min-width: 0;\n  }\n  .fp-controls {\n    display: inline-flex;\n    align-items: center;\n    gap: 2px;\n    flex: none;\n  }\n  .fp-icon-btn {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    width: 24px;\n    height: 24px;\n    padding: 0;\n    border: 0;\n    border-radius: 7px;\n    background: transparent;\n    color: rgba(255, 255, 255, 0.78);\n    cursor: pointer;\n    transition: background 120ms ease, color 120ms ease;\n  }\n  .fp-icon-btn:hover {\n    background: rgba(255, 255, 255, 0.14);\n    color: rgba(255, 255, 255, 0.98);\n  }\n  body.theme-light .fp-icon-btn {\n    color: rgba(20, 20, 24, 0.72);\n  }\n  body.theme-light .fp-icon-btn:hover {\n    background: rgba(0, 0, 0, 0.09);\n    color: rgba(20, 20, 24, 0.96);\n  }\n  .fp-icon-btn svg { width: 14px; height: 14px; }\n  .fp-icon-btn.is-primary {\n    background: rgba(255, 255, 255, 0.14);\n    color: #fff;\n  }\n  .fp-icon-btn.is-primary:hover {\n    background: rgba(255, 255, 255, 0.24);\n  }\n  body.theme-light .fp-icon-btn.is-primary {\n    background: rgba(0, 0, 0, 0.09);\n    color: rgba(20, 20, 24, 0.95);\n  }\n  body.theme-light .fp-icon-btn.is-primary:hover {\n    background: rgba(0, 0, 0, 0.16);\n  }\n  .fp-task-row {\n    display: flex;\n    align-items: center;\n    gap: 6px;\n    margin-top: 8px;\n    padding-top: 7px;\n    border-top: 1px solid rgba(255, 255, 255, 0.1);\n    font-size: 12px;\n    line-height: 1.3;\n  }\n  body.theme-light .fp-task-row {\n    border-top-color: rgba(0, 0, 0, 0.08);\n  }\n  .fp-task-row.is-empty {\n    color: rgba(255, 255, 255, 0.45);\n    font-size: 11px;\n  }\n  body.theme-light .fp-task-row.is-empty {\n    color: rgba(20, 20, 24, 0.45);\n  }\n  .fp-task-check {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    width: 16px;\n    height: 16px;\n    padding: 0;\n    border: 1.5px solid rgba(255, 255, 255, 0.45);\n    border-radius: 50%;\n    background: transparent;\n    color: transparent;\n    cursor: pointer;\n    flex: none;\n    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;\n  }\n  .fp-task-check[hidden] { display: none; }\n  .fp-task-check:hover:not(:disabled) {\n    border-color: #10b981;\n    color: #10b981;\n  }\n  .fp-task-check.is-checked {\n    background: #10b981;\n    border-color: #10b981;\n    color: #fff;\n  }\n  .fp-task-check:disabled {\n    opacity: 0.35;\n    cursor: default;\n  }\n  body.theme-light .fp-task-check {\n    border-color: rgba(20, 20, 24, 0.35);\n  }\n  .fp-task-check svg { width: 10px; height: 10px; stroke-width: 3; }\n  .fp-task-name {\n    flex: 1 1 auto;\n    min-width: 0;\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    color: inherit;\n    font-weight: 500;\n  }\n  .fp-task-row.is-empty .fp-task-name {\n    font-weight: 400;\n  }\n  .fp-task-name.is-checked {\n    text-decoration: line-through;\n    opacity: 0.55;\n  }\n  .fp-task-count {\n    flex: none;\n    font-size: 11px;\n    font-variant-numeric: tabular-nums;\n    color: rgba(255, 255, 255, 0.62);\n  }\n  .fp-task-count[hidden] { display: none; }\n  body.theme-light .fp-task-count {\n    color: rgba(20, 20, 24, 0.55);\n  }\n  .fp-task-clear {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    width: 18px;\n    height: 18px;\n    padding: 0;\n    border: 0;\n    border-radius: 5px;\n    background: transparent;\n    color: rgba(255, 255, 255, 0.5);\n    opacity: 0.72;\n    cursor: pointer;\n    flex: none;\n    transition: opacity 120ms ease, background 120ms ease, color 120ms ease;\n  }\n  .fp-task-clear[hidden] { display: none; }\n  .fp-task-clear:hover {\n    opacity: 1;\n    background: rgba(255, 255, 255, 0.14);\n    color: rgba(255, 255, 255, 0.98);\n  }\n  body.theme-light .fp-task-clear {\n    color: rgba(20, 20, 24, 0.45);\n  }\n  body.theme-light .fp-task-clear:hover {\n    background: rgba(0, 0, 0, 0.08);\n    color: rgba(20, 20, 24, 0.92);\n  }\n  .fp-task-clear svg { width: 11px; height: 11px; }\n</style>\n</head>\n<body>\n<div class=\"fp-wrap\" id=\"wrap\">\n  <div class=\"fp-card\" id=\"card\">\n    <div class=\"fp-progress-track\">\n      <div class=\"fp-progress-bar\" id=\"progressBar\"></div>\n    </div>\n    <div class=\"fp-row-main\">\n      <button type=\"button\" class=\"fp-mode\" id=\"modeBtn\" title=\"Switch mode (Work / Break)\">\n        <span class=\"fp-dot\"></span>\n        <span id=\"modeLabel\">WORK</span>\n      </button>\n      <div class=\"fp-time\" id=\"timeEl\">25:00</div>\n      <div class=\"fp-controls\">\n        <button type=\"button\" class=\"fp-icon-btn is-primary\" id=\"toggleBtn\" title=\"Start / Pause\"></button>\n        <button type=\"button\" class=\"fp-icon-btn\" id=\"resetBtn\" title=\"Reset\"></button>\n        <button type=\"button\" class=\"fp-icon-btn\" id=\"closeBtn\" title=\"Close panel\"></button>\n      </div>\n    </div>\n    <div class=\"fp-task-row is-empty\" id=\"taskRow\">\n      <button type=\"button\" class=\"fp-task-check\" id=\"taskCheck\" title=\"Complete task\" hidden></button>\n      <div class=\"fp-task-name\" id=\"taskName\">No active task</div>\n      <span class=\"fp-task-count\" id=\"taskCount\" hidden></span>\n      <button type=\"button\" class=\"fp-task-clear\" id=\"taskClear\" title=\"Clear task\" hidden></button>\n    </div>\n  </div>\n</div>\n<script>\n(function () {\n  var ipc = require(\"electron\").ipcRenderer;\n  var params = new URLSearchParams(location.search);\n  var ch = params.get(\"ch\") || \"\";\n  var icons = {};\n  var initDone = false;\n  var lastHeight = 0;\n\n  var wrapEl = document.getElementById(\"wrap\");\n  var cardEl = document.getElementById(\"card\");\n  var progressBar = document.getElementById(\"progressBar\");\n  var modeBtn = document.getElementById(\"modeBtn\");\n  var modeLabel = document.getElementById(\"modeLabel\");\n  var timeEl = document.getElementById(\"timeEl\");\n  var toggleBtn = document.getElementById(\"toggleBtn\");\n  var resetBtn = document.getElementById(\"resetBtn\");\n  var closeBtn = document.getElementById(\"closeBtn\");\n  var taskRow = document.getElementById(\"taskRow\");\n  var taskCheck = document.getElementById(\"taskCheck\");\n  var taskName = document.getElementById(\"taskName\");\n  var taskCount = document.getElementById(\"taskCount\");\n  var taskClear = document.getElementById(\"taskClear\");\n\n  function send(msg) {\n    if (ch) ipc.send(ch, msg);\n  }\n  function svg(name) {\n    return icons[name] || \"\";\n  }\n  function syncHeight(type, force) {\n    var h = Math.ceil(wrapEl.getBoundingClientRect().height);\n    if (h > 0 && (force || h !== lastHeight)) {\n      lastHeight = h;\n      send({ type: type || \"resize\", height: h });\n    }\n  }\n  function applyState(s) {\n    if (!s) return;\n    var isBreak = s.mode === \"BREAK\";\n    cardEl.classList.toggle(\"is-break\", isBreak);\n    cardEl.classList.toggle(\"is-running\", !!s.running);\n    modeLabel.textContent = isBreak ? \"\\u2615 BREAK\" : \"\\uD83C\\uDF45 WORK\";\n    timeEl.textContent = s.time || \"00:00\";\n    var pct = Math.round(Math.max(0, Math.min(1, s.progress || 0)) * 1000) / 10;\n    progressBar.style.width = pct + \"%\";\n    toggleBtn.innerHTML = svg(s.running ? \"pause\" : \"play\");\n    toggleBtn.title = s.running ? \"Pause\" : \"Start\";\n\n    var hasTask = !!(s.task && s.task.name);\n    taskRow.classList.toggle(\"is-empty\", !hasTask);\n    taskCheck.hidden = !hasTask;\n    taskClear.hidden = !hasTask;\n    if (hasTask) {\n      taskName.textContent = s.task.name;\n      taskName.title = s.task.name;\n      taskName.classList.toggle(\"is-checked\", !!s.task.checked);\n      taskCheck.classList.toggle(\"is-checked\", !!s.task.checked);\n      taskCheck.disabled = !s.task.hasPath;\n      taskCheck.title = s.task.checked ? \"Mark incomplete\" : \"Complete task\";\n      taskCheck.innerHTML = svg(\"check\");\n      var exp = s.task.expected;\n      var act = s.task.actual;\n      if (typeof exp === \"number\" && exp > 0) {\n        taskCount.hidden = false;\n        taskCount.textContent = (act >= 0 ? act : 0) + \"/\" + exp;\n      } else if (typeof act === \"number\" && act > 0) {\n        taskCount.hidden = false;\n        taskCount.textContent = String(act);\n      } else {\n        taskCount.hidden = true;\n      }\n    } else {\n      taskName.textContent = \"No active task\";\n      taskName.title = \"\";\n      taskName.classList.remove(\"is-checked\");\n      taskCount.hidden = true;\n    }\n    if (initDone) {\n      requestAnimationFrame(function () { syncHeight(\"resize\", false); });\n    }\n  }\n\n  modeBtn.addEventListener(\"click\", function () { send({ type: \"toggleMode\" }); });\n  toggleBtn.addEventListener(\"click\", function () { send({ type: \"toggleTimer\" }); });\n  resetBtn.addEventListener(\"click\", function () { send({ type: \"reset\" }); });\n  closeBtn.addEventListener(\"click\", function () { send({ type: \"close\" }); });\n  taskCheck.addEventListener(\"click\", function () { send({ type: \"completeTask\" }); });\n  taskClear.addEventListener(\"click\", function () { send({ type: \"clearTask\" }); });\n\n  ipc.on(ch + \"-reply\", function (_ev, msg) {\n    if (!msg) return;\n    if (msg.type === \"init\") {\n      icons = msg.icons || {};\n      resetBtn.innerHTML = svg(\"rotate-ccw\");\n      closeBtn.innerHTML = svg(\"x\");\n      taskClear.innerHTML = svg(\"x\");\n      document.body.className = msg.isDark ? \"theme-dark\" : \"theme-light\";\n      applyState(msg.state);\n      if (!initDone) {\n        initDone = true;\n        requestAnimationFrame(function () { syncHeight(\"show\", true); });\n      }\n    } else if (msg.type === \"state\") {\n      applyState(msg.state);\n    }\n  });\n\n  send({ type: \"ready\" });\n})();\n</script>\n</body>\n</html>", "utf8");
+    remote.ipcMain.on(this.channel, this.ipcHandler);
+    const win = new remote.BrowserWindow({
+      x,
+      y,
+      width,
+      height: initHeight,
+      show: false,
+      frame: false,
+      movable: true,
+      transparent: true,
+      backgroundColor: "#00000000",
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      focusable: true,
+      hasShadow: false,
+      type: "panel",
+      webPreferences: {
+        nodeIntegration: true,
+        contextIsolation: false,
+        sandbox: false
+      }
+    });
+    this.win = win;
+    try { win.setAlwaysOnTop(true, "pop-up-menu"); } catch (_e) {}
+    try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch (_e) {}
+    if (this.plugin.timer && this.plugin.timer.subscribe) {
+      this.unsubs.push(this.plugin.timer.subscribe(() => this.pushState()));
+    }
+    if (this.plugin.tracker && this.plugin.tracker.store && this.plugin.tracker.store.subscribe) {
+      this.unsubs.push(this.plugin.tracker.store.subscribe(() => this.pushState()));
+    }
+    win.on("closed", () => {
+      this.cleanup();
+    });
+    win.loadURL(url.pathToFileURL(htmlPath).href + "?ch=" + encodeURIComponent(this.channel));
+    return true;
+  }
+  cleanup() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const unsub of this.unsubs) {
+      try { unsub(); } catch (_e) {}
+    }
+    this.unsubs = [];
+    try {
+      this.remote && this.remote.ipcMain && this.remote.ipcMain.removeListener(this.channel, this.ipcHandler);
+    } catch (_e) {}
+    if (this.plugin.floatingPanel === this) {
+      this.plugin.floatingPanel = void 0;
+    }
+    this.win = void 0;
+  }
+  close() {
+    const win = this.win;
+    this.cleanup();
+    if (win && !win.isDestroyed()) {
+      try { win.close(); } catch (_e) {}
+    }
+  }
+}
 
 /* nosourcemap */
