@@ -1550,10 +1550,14 @@ var join = (...partSegments) => {
 var appendUnderDayPlanner = async (app, file, lineToAdd) => {
   await app.vault.process(file, (content) => {
     const lines = content.split("\n");
-    const headingRegex = /^##\s+Day\s+plann?er\s*$/i;
-    let headingIdx = lines.findIndex((l) => headingRegex.test(l.trim()));
+    const emojiHeadingRegex = /^##\s+🪧\s+Day\s+plann?er\s*$/i;
+    const plainHeadingRegex = /^##\s+Day\s+plann?er\s*$/i;
+    let headingIdx = lines.findIndex((l) => emojiHeadingRegex.test(l.trim()));
     if (headingIdx === -1) {
-      return `${content.trimEnd()}\n\n## Day planner\n${lineToAdd}`;
+      headingIdx = lines.findIndex((l) => plainHeadingRegex.test(l.trim()));
+    }
+    if (headingIdx === -1) {
+      return `${content.trimEnd()}\n\n## 🪧 Day Planner\n${lineToAdd}`;
     } else {
       let insertIdx = lines.length;
       for (let i = headingIdx + 1; i < lines.length; i++) {
